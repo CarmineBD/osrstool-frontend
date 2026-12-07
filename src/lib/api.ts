@@ -18,6 +18,7 @@ import {
   hasAtMostDecimalPlaces,
   normalizeBoundedText,
 } from "@/lib/validation";
+import { getStoredMarketMode } from "@/lib/marketMode";
 
 function resolveApiUrl(): string {
   const directUrl =
@@ -42,11 +43,11 @@ function toApiUrl(path: string): URL {
   }
 
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  if (/^https?:\/\//i.test(API_URL)) {
-    return new URL(`${API_URL}${normalizedPath}`);
-  }
-
-  return new URL(`${API_URL}${normalizedPath}`, window.location.origin);
+  const url = /^https?:\/\//i.test(API_URL)
+    ? new URL(`${API_URL}${normalizedPath}`)
+    : new URL(`${API_URL}${normalizedPath}`, window.location.origin);
+  url.searchParams.set("market", getStoredMarketMode());
+  return url;
 }
 
 export interface Method {

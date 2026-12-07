@@ -16,7 +16,7 @@ import { useSeo } from "@/hooks/useSeo";
 const SEO_TITLE = "Cookies and Local Storage | RSMethods";
 const SEO_DESCRIPTION =
   "A frontend audit of cookies, local storage, session storage, authentication storage, and other browser-side storage used by RSMethods.";
-const LAST_UPDATED = "August 16, 2026";
+const LAST_UPDATED = "November 15, 2026";
 
 type StorageRow = {
   item: string;
@@ -28,6 +28,15 @@ type StorageRow = {
 };
 
 const storageRows: readonly StorageRow[] = [
+  {
+    item: "rsmethods-market-mode",
+    technology: "localStorage",
+    purpose:
+      "Stores whether prices, volumes, profits, and market history are shown for standard OSRS or Hardcore worlds.",
+    provider: "RSMethods",
+    duration: "Until you choose a different market or clear browser storage.",
+    strictlyNecessary: "No",
+  },
   {
     item: "rsmethods-theme",
     technology: "localStorage",
