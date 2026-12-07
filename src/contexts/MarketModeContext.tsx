@@ -19,12 +19,10 @@ export function MarketModeProvider({ children }: { children: ReactNode }) {
 
   const setMarketMode = useCallback(
     (nextMarketMode: MarketMode) => {
-      setMarketModeState((currentMarketMode) => {
-        if (currentMarketMode === nextMarketMode) return currentMarketMode;
-        window.localStorage.setItem(MARKET_MODE_STORAGE_KEY, nextMarketMode);
-        queryClient.clear();
-        return nextMarketMode;
-      });
+      if (getStoredMarketMode() === nextMarketMode) return;
+      window.localStorage.setItem(MARKET_MODE_STORAGE_KEY, nextMarketMode);
+      setMarketModeState(nextMarketMode);
+      void queryClient.resetQueries();
     },
     [queryClient],
   );
