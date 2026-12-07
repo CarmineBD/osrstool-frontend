@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { fetchAllMethodRows } from "./seo-catalog.mjs";
 
 const siteUrl = (
   process.env.SEO_SITE_URL ??
@@ -10,9 +11,7 @@ const apiUrl = (process.env.SEO_API_URL ??
   "https://osrstool-backend-production.up.railway.app").replace(/\/$/, "");
 const robotsDirective = process.env.VITE_ROBOTS?.trim();
 const outputDirectory = path.resolve("dist");
-const methodsEndpoint = `${apiUrl}/methods/search?enabled=true&variants=all`;
-const SEO_FETCH_ATTEMPTS = 3;
-const SEO_FETCH_RETRY_DELAY_MS = 1_000;
+const methodsEndpoint = `${apiUrl}/methods/search?enabled=true&variants=all&perPage=100`;
 const staticPaths = [
   "/",
   "/allMethods",
@@ -78,70 +77,6 @@ function addRobotsDirective(html) {
     "</head>",
     `    <meta name="robots" content="${escapeHtml(robotsDirective)}" />\n  </head>`,
   );
-}
-
-function toPositiveNumber(value) {
-  const parsed = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
-}
-
-async function fetchMethodPage(page) {
-  let response;
-  let lastError;
-
-  for (let attempt = 1; attempt <= SEO_FETCH_ATTEMPTS; attempt += 1) {
-    try {
-      response = await fetch(`${methodsEndpoint}&page=${page}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-      });
-      break;
-    } catch (error) {
-      lastError = error;
-      if (attempt < SEO_FETCH_ATTEMPTS) {
-        await new Promise((resolve) => {
-          setTimeout(resolve, SEO_FETCH_RETRY_DELAY_MS * attempt);
-        });
-      }
-    }
-  }
-
-  if (!response) {
-    throw lastError;
-  }
-
-  if (!response.ok) {
-    throw new Error(`SEO catalog request failed for page ${page}: HTTP ${response.status}`);
-  }
-
-  const payload = await response.json();
-  const data = payload?.data;
-  const meta = payload?.meta ?? data?.meta ?? {};
-  const total = toPositiveNumber(data?.total ?? meta.total);
-  const perPage = toPositiveNumber(
-    data?.perPage ?? data?.pageSize ?? meta.perPage ?? meta.pageSize,
-  );
-  if (!Array.isArray(data?.methods) || total === undefined || perPage === undefined) {
-    throw new Error(`SEO catalog response for page ${page} has an unexpected format.`);
-  }
-
-  return { methods: data.methods, total, perPage };
-}
-
-async function fetchAllMethodRows() {
-  const firstPage = await fetchMethodPage(1);
-  const totalPages = Math.ceil(firstPage.total / firstPage.perPage);
-  const pageNumbers = Array.from({ length: totalPages - 1 }, (_, index) => index + 2);
-  const remainingPages = [];
-  const concurrency = 8;
-
-  for (let index = 0; index < pageNumbers.length; index += concurrency) {
-    const batch = pageNumbers.slice(index, index + concurrency);
-    remainingPages.push(...(await Promise.all(batch.map(fetchMethodPage))));
-  }
-
-  return [firstPage, ...remainingPages].flatMap((page) => page.methods);
 }
 
 function methodSummary(method, variant) {
@@ -225,7 +160,7 @@ async function main() {
     await readFile(path.join(outputDirectory, "index.html"), "utf8"),
   );
   await writeFile(path.join(outputDirectory, "index.html"), template);
-  const rows = await fetchAllMethodRows();
+  const rows = await fetchAllMethodRows(methodsEndpoint);
   const methods = new Map();
   const pages = new Map();
 
