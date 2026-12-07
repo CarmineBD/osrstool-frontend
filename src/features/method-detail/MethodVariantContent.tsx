@@ -41,10 +41,18 @@ import {
   getStrategyRecommendation,
   type StrategyRecommendation,
 } from "@/features/method-detail/marketImpactStrategy";
+import {
+  formatGameTickCount,
+  formatGameTickSeconds,
+  isWholeGameTick,
+} from "@/lib/gameTicks";
 import { cn, formatNumber, formatPercent, getUrlByType } from "@/lib/utils";
 import type { Item, Method, Variant } from "@/lib/api";
 import { LikeButton } from "@/features/methods/LikeButton";
 import { MethodDetailFooter } from "@/features/method-detail/MethodDetailFooter";
+import { DynamicVariantDetails } from "@/features/method-detail/DynamicVariantDetails";
+import { VariantModifierControls } from "@/features/method-detail/VariantModifierControls";
+import type { PlayerInfo, VariantModifierSelection } from "@/lib/api";
 
 const LazyVariantHistoryChart = lazy(
   () => import("@/components/VariantHistoryChart"),
@@ -64,6 +72,11 @@ interface MethodVariantContentProps {
   inputsTotal?: number;
   outputsTotal?: number;
   isItemsLoading?: boolean;
+  player: PlayerInfo | null;
+  isAuthenticated: boolean;
+  isModifierLoading: boolean;
+  modifierError: Error | null;
+  onModifierSelectionChange: (selection?: VariantModifierSelection) => void;
 }
 
 function formatLiquidityScore(score?: number): string {
@@ -418,6 +431,7 @@ function MissingRequirementsNotice({
 }
 
 function MetricsCards({ variant }: { variant: Variant }) {
+  const isDynamic = variant.calculationMode === "dynamic";
   const xpHourEntries = variant.xpHour ?? [];
   const xpHourTotal = xpHourEntries.reduce(
     (total, { experience }) => total + experience,
@@ -569,7 +583,7 @@ function MetricsCards({ variant }: { variant: Variant }) {
 
           <div className={rowClassName}>
             <MetricLabelWithInfo
-              label="Click intensity"
+              label={isDynamic ? "Clicks/hr" : "Click intensity"}
               tooltip={
                 <p className="m-0">
                   The number of clicks required for 1 hour of this method.
@@ -583,6 +597,37 @@ function MetricsCards({ variant }: { variant: Variant }) {
                 : "N/A"}
             </span>
           </div>
+
+          {isDynamic ? (
+            <>
+              <div className={rowClassName}>
+                <span className={labelClassName}>Total cycle duration</span>
+                {isWholeGameTick(variant.cycleTotalDurationTicks) ? (
+                  <div className="flex flex-col items-end gap-1">
+                    <span className={valueClassName}>
+                      {formatGameTickSeconds(variant.cycleTotalDurationTicks)} seconds
+                    </span>
+                    <span className={EDITOR_META_TEXT_CLASS}>
+                      {formatGameTickCount(variant.cycleTotalDurationTicks)}
+                    </span>
+                  </div>
+                ) : (
+                  <span className={valueClassName}>N/A</span>
+                )}
+              </div>
+
+              <div className={rowClassName}>
+                <span className={labelClassName}>Cycles/hr</span>
+                <span className={valueClassName}>
+                  {typeof variant.cyclesPerHour === "number"
+                    ? variant.cyclesPerHour.toLocaleString(undefined, {
+                        maximumFractionDigits: 1,
+                      })
+                    : "N/A"}
+                </span>
+              </div>
+            </>
+          ) : null}
 
           <div className={rowClassName}>
             <MetricLabelWithInfo
@@ -726,6 +771,11 @@ export function MethodVariantContent({
   inputsTotal,
   outputsTotal,
   isItemsLoading = false,
+  player,
+  isAuthenticated,
+  isModifierLoading,
+  modifierError,
+  onModifierSelectionChange,
 }: MethodVariantContentProps) {
   const [showAdvancedItemDetails, setShowAdvancedItemDetails] = useState(false);
   const toggleAdvancedItemDetails = () =>
@@ -785,6 +835,17 @@ export function MethodVariantContent({
           ) : (
             <EmptySelectionState description="No description is configured for this variant yet." />
           )}
+
+          <DynamicVariantDetails variant={variant} itemsMap={itemsMap} />
+
+          <VariantModifierControls
+            variant={variant}
+            player={player}
+            isAuthenticated={isAuthenticated}
+            isLoading={isModifierLoading}
+            error={modifierError}
+            onSelectionChange={onModifierSelectionChange}
+          />
         </div>
 
         <EditorSubsection

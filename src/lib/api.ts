@@ -18,6 +18,7 @@ import {
   hasAtMostDecimalPlaces,
   normalizeBoundedText,
 } from "@/lib/validation";
+import { getStoredMarketMode } from "@/lib/marketMode";
 
 function resolveApiUrl(): string {
   const directUrl =
@@ -42,11 +43,11 @@ function toApiUrl(path: string): URL {
   }
 
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  if (/^https?:\/\//i.test(API_URL)) {
-    return new URL(`${API_URL}${normalizedPath}`);
-  }
-
-  return new URL(`${API_URL}${normalizedPath}`, window.location.origin);
+  const url = /^https?:\/\//i.test(API_URL)
+    ? new URL(`${API_URL}${normalizedPath}`)
+    : new URL(`${API_URL}${normalizedPath}`, window.location.origin);
+  url.searchParams.set("market", getStoredMarketMode());
+  return url;
 }
 
 export interface Method {
@@ -78,6 +79,13 @@ export interface IoItem {
   quantity: number;
   type?: IoItemType;
   reason?: string | null;
+}
+
+export type DynamicActionCondition = "always" | "success" | "failure";
+
+export interface DynamicActionItem extends IoItem {
+  targetId?: string;
+  condition?: DynamicActionCondition;
 }
 
 export interface ProfitGrowth {
@@ -169,6 +177,41 @@ export const VARIANT_ACTION_TYPE_OPTIONS = [
 ] as const;
 export type VariantActionType = (typeof VARIANT_ACTION_TYPE_OPTIONS)[number];
 
+export type VariantCalculationMode = "fixed" | "dynamic";
+
+export interface DynamicActionSkillXp {
+  targetId?: string;
+  skillId: number;
+  experience: number;
+  skill?: string;
+  condition?: DynamicActionCondition;
+}
+
+export interface DynamicVariantAction {
+  id?: string;
+  name: string;
+  rollIntervalTicks: number;
+  baseSuccessChance?: number;
+  inputs: DynamicActionItem[];
+  outputs: DynamicActionItem[];
+  xpGained: DynamicActionSkillXp[];
+  /** Editor-only failure effects. They are converted to API conditions on submit. */
+  failureInputs?: DynamicActionItem[];
+  failureOutputs?: DynamicActionItem[];
+  failureXpGained?: DynamicActionSkillXp[];
+}
+
+export interface DynamicCycleStep {
+  id?: string;
+  targetId?: string;
+  name: string;
+  stepOrderPosition: number;
+  clicksMade: number;
+  isAfk?: boolean;
+  actionsMade?: number | null;
+  durationTicks?: number | null;
+}
+
 export interface Variant {
   id?: string;
   slug?: string;
@@ -178,6 +221,7 @@ export interface Variant {
   likes?: number;
   likedByMe?: boolean;
   members: boolean;
+  calculationMode?: VariantCalculationMode;
   description?: string;
   afkiness?: number;
   clickIntensity?: number;
@@ -208,6 +252,63 @@ export interface Variant {
   tags?: VariantTag[];
   inputs: IoItem[];
   outputs: IoItem[];
+  /** Editor payload for a dynamic calculation. */
+  dynamicAction?: DynamicVariantAction;
+  /** Dynamic action returned by method detail endpoints. */
+  action?: DynamicVariantAction;
+  cycleSteps?: DynamicCycleStep[];
+  cycleTotalDurationTicks?: number;
+  cyclesPerHour?: number;
+  modifiers?: VariantModifier[];
+}
+
+export type ModifierType = "skill_level" | "location" | "equipment";
+export type ModifierOperation = "set" | "add" | "multiply";
+export type ModifierTargetType = "actions" | "cycle_steps";
+export type ModifierValueType = "constant" | "curve";
+
+export interface ModifierCurve {
+  interpolation: "linear";
+  points: Array<{ input: number; output: number }>;
+}
+
+export interface VariantModifierEffect {
+  id?: string;
+  target_type: ModifierTargetType;
+  target_id: string;
+  target_property:
+    | "rollIntervalTicks"
+    | "baseSuccessChance"
+    | "durationTicks"
+    | "clicksMade"
+    | "isAfk"
+    | "actionsMade";
+  operation: ModifierOperation;
+  value_type: ModifierValueType;
+  value: number | boolean | ModifierCurve;
+  priority?: number;
+}
+
+export interface VariantModifier {
+  id?: string;
+  name: string;
+  type: ModifierType;
+  skill_id?: number | null;
+  skill?: {
+    id: number;
+    key: string;
+    name: string;
+  } | null;
+  effects: VariantModifierEffect[];
+}
+
+export interface VariantModifierSelection {
+  variant_id: string;
+  modifiers: Array<{
+    type: ModifierType;
+    skill?: string;
+    value: string | number;
+  }>;
 }
 
 export type IconSource = "item" | "game_icon";
@@ -349,11 +450,20 @@ function parseMethodsFromResponse(value: unknown): Method[] {
 }
 
 function normalizeVariant(variant: Variant): Variant {
+  const calculationMode =
+    variant.calculationMode === "dynamic" ? "dynamic" : "fixed";
+  const dynamicAction =
+    calculationMode === "dynamic"
+      ? (variant.dynamicAction ?? variant.action)
+      : undefined;
+
   return {
     ...variant,
     icon_id: normalizeIconId(variant.icon_id),
     iconSource: normalizeIconSource(variant.iconSource),
     members: variant.members ?? false,
+    calculationMode,
+    ...(dynamicAction ? { dynamicAction } : {}),
   };
 }
 
@@ -750,6 +860,7 @@ export interface QuestOption {
 }
 
 export interface SkillOption {
+  id?: number;
   label: string;
   value: string;
   name: string;
@@ -769,6 +880,7 @@ export type SkillSummaryEntry = {
   bestProfit?: SkillSummaryMethod | null;
   bestAfk?: SkillSummaryMethod | null;
   bestXp?: SkillSummaryMethod | null;
+  officialVariantCount?: number;
 };
 
 export interface MethodsSkillsSummaryResponse {
@@ -860,6 +972,9 @@ export interface SkillRoadmap {
   currentExperience: number;
   targetLevel: number;
   targetExperience: number;
+  experienceRemaining?: number;
+  goalReached?: boolean;
+  message?: string | null;
   totalHours: number;
   averageAfkPercent: number;
   totalProfit: RoadmapProfitRange;
@@ -1224,23 +1339,28 @@ function parseSkillOptions(value: unknown): SkillOption[] {
   const unique = new Map<string, SkillOption>();
 
   for (const entry of entries) {
+    const record =
+      entry && typeof entry === "object"
+        ? (entry as Record<string, unknown>)
+        : undefined;
     const skillName =
       typeof entry === "string"
         ? entry
-        : entry && typeof entry === "object"
-          ? (((entry as Record<string, unknown>).name ??
-              (entry as Record<string, unknown>).skill ??
-              (entry as Record<string, unknown>).label ??
-              "") as string)
+        : record
+          ? ((record.name ?? record.skill ?? record.label ?? "") as string)
           : "";
 
     if (typeof skillName !== "string" || !skillName.trim()) continue;
     const name = skillName.trim();
     const value = name.toLowerCase();
+    const parsedId = Number(record?.id);
     unique.set(value, {
       label: name,
       value,
       name,
+      ...(Number.isSafeInteger(parsedId) && parsedId > 0
+        ? { id: parsedId }
+        : {}),
     });
   }
 
@@ -1288,12 +1408,36 @@ export async function fetchSkills(): Promise<SkillOption[]> {
   return parseSkillOptions(json);
 }
 
+function normalizeSkillSummaryMethod(
+  method: SkillSummaryMethod | null | undefined,
+) {
+  if (!method) return method ?? null;
+
+  return {
+    ...method,
+    variants: (method.variants ?? []).map(normalizeVariant),
+  };
+}
+
+function normalizeSkillSummaryEntry(
+  entry: SkillSummaryEntry,
+): SkillSummaryEntry {
+  return {
+    ...entry,
+    bestProfit: normalizeSkillSummaryMethod(entry.bestProfit),
+    bestXp: normalizeSkillSummaryMethod(entry.bestXp),
+    bestAfk: normalizeSkillSummaryMethod(entry.bestAfk),
+  };
+}
+
 export async function fetchMethodsSkillsSummary(
   player?: PlayerInfo,
-  enabled = false,
+  enabled?: boolean,
 ): Promise<MethodsSkillsSummaryResponse> {
   const url = toApiUrl("/methods/skills/summary");
-  url.searchParams.set("enabled", String(enabled));
+  if (enabled !== undefined) {
+    url.searchParams.set("enabled", String(enabled));
+  }
 
   const res = await apiFetch(url.toString(), {
     method: "POST",
@@ -1321,7 +1465,15 @@ export async function fetchMethodsSkillsSummary(
       ? (root.meta as MethodsSkillsSummaryResponse["meta"])
       : undefined;
 
-  return { data, meta };
+  return {
+    data: Object.fromEntries(
+      Object.entries(data).map(([skill, entry]) => [
+        skill,
+        normalizeSkillSummaryEntry(entry),
+      ]),
+    ),
+    meta,
+  };
 }
 
 export async function fetchSkillRoadmap(
@@ -1506,6 +1658,37 @@ export async function fetchMethodDetailBySlug(
   return { method: normalizeMethod(method), warnings };
 }
 
+export async function fetchMethodDetailWithModifiers(
+  id: string,
+  modifiers: VariantModifierSelection[],
+  player?: PlayerInfo,
+): Promise<MethodDetailResponse> {
+  const res = await apiFetch(toApiUrl(`/methods/${id}/modifiers`).toString(), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...(player ? { player } : {}),
+      modifiers,
+    }),
+  });
+  if (!res.ok) {
+    throw await buildApiRequestError(
+      res,
+      `HTTP ${res.status} - Error applying modifiers`,
+    );
+  }
+  const json: unknown = await res.json();
+  const method =
+    (json as { data?: { method?: Method } }).data?.method ??
+    (json as { data?: Method }).data ??
+    (json as { method?: Method }).method;
+  if (!method) {
+    throw new Error("Method not found");
+  }
+  const warnings = parseWarnings((json as { warnings?: unknown }).warnings);
+  return { method: normalizeMethod(method), warnings };
+}
+
 export async function likeVariant(variantId: string): Promise<void> {
   const res = await apiFetch(`${API_URL}/methods/variant/${variantId}/like`, {
     method: "POST",
@@ -1554,25 +1737,71 @@ export interface UpsertMethodValues extends UpdateMethodBasicDto {
   iconSource: IconSource;
 }
 
-export interface UpdateVariantDto {
+interface UpdateVariantBaseDto {
   id?: string;
   label: string;
   icon_id: number;
   iconSource: IconSource;
   members: boolean;
   description?: string;
-  afkiness?: number;
-  clickIntensity?: number;
   riskLevel?: string;
   wilderness?: boolean;
-  actionsPerHour: number;
-  actionType: VariantActionType;
-  xpHour?: { skill: string; experience: number }[];
+  actionsPerHour?: number;
+  calculationMode: VariantCalculationMode;
   requirements?: Requirement;
   recommendations?: Requirement;
+}
+
+export interface FixedUpdateVariantDto extends UpdateVariantBaseDto {
+  calculationMode: "fixed";
+  actionType: VariantActionType;
+  afkiness?: number;
+  clickIntensity?: number;
+  actionsPerHour: number;
+  xpHour?: { skill: string; experience: number }[];
   inputs: IoItem[];
   outputs: IoItem[];
 }
+
+export interface DynamicUpdateVariantDto extends UpdateVariantBaseDto {
+  calculationMode: "dynamic";
+  dynamicAction: {
+    id?: string;
+    name: string;
+    rollIntervalTicks: number;
+    baseSuccessChance?: number;
+    inputs?: Array<{
+      targetId?: string;
+      id: number;
+      quantity: number;
+      condition?: DynamicActionCondition;
+    }>;
+    outputs?: Array<{
+      targetId?: string;
+      id: number;
+      quantity: number;
+      condition?: DynamicActionCondition;
+    }>;
+    xpGained?: Array<{
+      targetId?: string;
+      skillId: number;
+      experience: number;
+      condition?: DynamicActionCondition;
+    }>;
+  };
+  cycleSteps: Array<{
+    targetId?: string;
+    name: string;
+    stepOrderPosition: number;
+    clicksMade: number;
+    isAfk: boolean;
+    actionsMade?: number;
+    durationTicks?: number;
+  }>;
+  modifiers?: VariantModifier[];
+}
+
+export type UpdateVariantDto = FixedUpdateVariantDto | DynamicUpdateVariantDto;
 
 export interface UpdateMethodDto extends UpsertMethodValues {
   variants: UpdateVariantDto[];
@@ -1585,6 +1814,108 @@ function mapIoItems(items: IoItem[] | undefined, type: IoItemType): IoItem[] {
     type,
     reason: item.reason ?? null,
   }));
+}
+
+function mapDynamicActionItems(
+  items: DynamicActionItem[] | undefined,
+  condition?: DynamicActionCondition,
+): Array<{
+  id: number;
+  targetId?: string;
+  quantity: number;
+  condition?: DynamicActionCondition;
+}> {
+  return (items ?? []).map((item) => ({
+    id: item.id,
+    ...(item.targetId ? { targetId: item.targetId } : {}),
+    quantity: item.quantity,
+    ...(condition ? { condition } : {}),
+  }));
+}
+
+function actionEffectsMatch<T>(
+  success: T[],
+  failure: T[],
+  getKey: (entry: T) => number,
+  getValue: (entry: T) => number,
+): boolean {
+  if (success.length !== failure.length) return false;
+  const failureByKey = new Map(
+    failure.map((entry) => [getKey(entry), getValue(entry)]),
+  );
+  return (
+    failureByKey.size === success.length &&
+    success.every(
+      (entry) => failureByKey.get(getKey(entry)) === getValue(entry),
+    )
+  );
+}
+
+function mapConditionalActionItems(
+  success: DynamicActionItem[],
+  failure: DynamicActionItem[],
+): Array<{
+  id: number;
+  targetId?: string;
+  quantity: number;
+  condition?: DynamicActionCondition;
+}> {
+  if (
+    actionEffectsMatch(
+      success,
+      failure,
+      (entry) => entry.id,
+      (entry) => entry.quantity,
+    )
+  ) {
+    return mapDynamicActionItems(success, "always");
+  }
+
+  return [
+    ...mapDynamicActionItems(success, "success"),
+    ...mapDynamicActionItems(failure, "failure"),
+  ];
+}
+
+function mapConditionalActionXp(
+  success: DynamicActionSkillXp[],
+  failure: DynamicActionSkillXp[],
+): Array<{
+  skillId: number;
+  targetId?: string;
+  experience: number;
+  condition?: DynamicActionCondition;
+}> {
+  if (
+    actionEffectsMatch(
+      success,
+      failure,
+      (entry) => entry.skillId,
+      (entry) => entry.experience,
+    )
+  ) {
+    return success.map((entry) => ({
+      skillId: entry.skillId,
+      ...(entry.targetId ? { targetId: entry.targetId } : {}),
+      experience: entry.experience,
+      condition: "always",
+    }));
+  }
+
+  return [
+    ...success.map((entry) => ({
+      skillId: entry.skillId,
+      ...(entry.targetId ? { targetId: entry.targetId } : {}),
+      experience: entry.experience,
+      condition: "success" as const,
+    })),
+    ...failure.map((entry) => ({
+      skillId: entry.skillId,
+      ...(entry.targetId ? { targetId: entry.targetId } : {}),
+      experience: entry.experience,
+      condition: "failure" as const,
+    })),
+  ];
 }
 
 function normalizeIconId(value: unknown): number | null {
@@ -1871,25 +2202,54 @@ async function buildApiRequestError(
 }
 
 function buildVariantSignaturePayload(variant: Variant) {
-  return {
+  const base = {
     id: variant.id,
     label: variant.label,
     icon_id: normalizeIconId(variant.icon_id),
     iconSource: normalizeIconSource(variant.iconSource),
     members: variant.members ?? false,
     description: variant.description,
-    clickIntensity: variant.clickIntensity,
-    afkiness: variant.afkiness,
     riskLevel: variant.riskLevel,
     wilderness: variant.wilderness,
-    actionsPerHour: variant.actionsPerHour,
-    actionType: variant.actionType,
-    xpHour: variant.xpHour,
     requirements: variant.requirements ?? {},
     recommendations: variant.recommendations,
+    calculationMode:
+      variant.calculationMode === "dynamic" ? "dynamic" : "fixed",
+  };
+
+  if (variant.calculationMode === "dynamic") {
+    return {
+      ...base,
+      dynamicAction: variant.dynamicAction,
+      cycleSteps: variant.cycleSteps,
+      modifiers: variant.modifiers,
+    };
+  }
+
+  return {
+    ...base,
+    actionType: variant.actionType,
+    clickIntensity: variant.clickIntensity,
+    afkiness: variant.afkiness,
+    actionsPerHour: variant.actionsPerHour,
+    xpHour: variant.xpHour,
     inputs: mapIoItems(variant.inputs, "input"),
     outputs: mapIoItems(variant.outputs, "output"),
   };
+}
+
+function mapVariantModifiers(modifiers: VariantModifier[]): VariantModifier[] {
+  return modifiers.map((modifier) => {
+    const payload = { ...modifier };
+    delete payload.skill;
+    delete payload.skill_id;
+    return {
+      ...payload,
+      ...(modifier.type === "skill_level" && modifier.skill_id != null
+        ? { skill_id: modifier.skill_id }
+        : {}),
+    };
+  });
 }
 
 function buildVariantUpdatePayload(variant: Variant): UpdateVariantDto {
@@ -1897,8 +2257,153 @@ function buildVariantUpdatePayload(variant: Variant): UpdateVariantDto {
   if (!icon_id) {
     throw new Error("Variant icon_id is required");
   }
+  if (variant.calculationMode === "dynamic") {
+    const dynamicAction = variant.dynamicAction;
+    if (!dynamicAction?.name.trim()) {
+      throw new Error("Dynamic action name is required");
+    }
+    if (
+      !Number.isSafeInteger(dynamicAction.rollIntervalTicks) ||
+      dynamicAction.rollIntervalTicks <= 0
+    ) {
+      throw new Error(
+        "Dynamic action rollIntervalTicks must be a positive integer",
+      );
+    }
+    if (!variant.cycleSteps?.length) {
+      throw new Error("At least one dynamic cycle step is required");
+    }
+
+    const cycleSteps: DynamicUpdateVariantDto["cycleSteps"] =
+      variant.cycleSteps.map((step, index) => {
+        if (!step.name.trim()) {
+          throw new Error(`Dynamic cycle step ${index + 1} name is required`);
+        }
+        if (!Number.isSafeInteger(step.clicksMade) || step.clicksMade < 0) {
+          throw new Error(
+            `Dynamic cycle step ${index + 1} clicks must be a non-negative integer`,
+          );
+        }
+
+        const actionsMade = step.actionsMade ?? 0;
+        if (!Number.isSafeInteger(actionsMade) || actionsMade < 0) {
+          throw new Error(
+            `Dynamic cycle step ${index + 1} actions made must be a non-negative integer`,
+          );
+        }
+        if (typeof step.isAfk !== "boolean") {
+          throw new Error(`Dynamic cycle step ${index + 1} isAfk is required`);
+        }
+        if (actionsMade > 0) {
+          return {
+            ...(step.targetId ?? step.id
+              ? { targetId: step.targetId ?? step.id }
+              : {}),
+            name: step.name.trim(),
+            stepOrderPosition: index + 1,
+            clicksMade: step.clicksMade,
+            actionsMade,
+            isAfk: step.isAfk,
+          };
+        }
+
+        const durationTicks = step.durationTicks ?? 0;
+        if (!Number.isSafeInteger(durationTicks) || durationTicks < 0) {
+          throw new Error(
+            `Dynamic cycle step ${index + 1} duration must be a non-negative number of game ticks`,
+          );
+        }
+        return {
+          ...(step.targetId ?? step.id
+            ? { targetId: step.targetId ?? step.id }
+            : {}),
+          name: step.name.trim(),
+          stepOrderPosition: index + 1,
+          clicksMade: step.clicksMade,
+          durationTicks,
+          isAfk: step.isAfk,
+        };
+      });
+    const cycleTotalDurationTicks = cycleSteps.reduce(
+      (total, step) =>
+        total +
+        (step.actionsMade === undefined
+          ? (step.durationTicks ?? 0)
+          : step.actionsMade * dynamicAction.rollIntervalTicks),
+      0,
+    );
+    if (cycleTotalDurationTicks <= 0) {
+      throw new Error("Dynamic cycle duration must be greater than zero");
+    }
+
+    return {
+      id: variant.id,
+      label: variant.label,
+      icon_id,
+      iconSource: normalizeIconSource(variant.iconSource),
+      members: variant.members ?? false,
+      description: variant.description,
+      riskLevel: variant.riskLevel,
+      wilderness: variant.wilderness,
+      calculationMode: "dynamic",
+      requirements: variant.requirements ?? {},
+      recommendations: variant.recommendations,
+      dynamicAction: {
+        ...(dynamicAction.id ? { id: dynamicAction.id } : {}),
+        name: dynamicAction.name.trim(),
+        rollIntervalTicks: dynamicAction.rollIntervalTicks,
+        ...(dynamicAction.baseSuccessChance !== undefined
+          ? { baseSuccessChance: dynamicAction.baseSuccessChance }
+          : {}),
+        ...(dynamicAction.inputs.length > 0 ||
+        (dynamicAction.failureInputs?.length ?? 0) > 0
+          ? {
+              inputs:
+                dynamicAction.baseSuccessChance !== undefined
+                  ? mapConditionalActionItems(
+                      dynamicAction.inputs,
+                      dynamicAction.failureInputs ?? [],
+                    )
+                  : mapDynamicActionItems(dynamicAction.inputs),
+            }
+          : {}),
+        ...(dynamicAction.outputs.length > 0 ||
+        (dynamicAction.failureOutputs?.length ?? 0) > 0
+          ? {
+              outputs:
+                dynamicAction.baseSuccessChance !== undefined
+                  ? mapConditionalActionItems(
+                      dynamicAction.outputs,
+                      dynamicAction.failureOutputs ?? [],
+                    )
+                  : mapDynamicActionItems(dynamicAction.outputs),
+            }
+          : {}),
+        ...(dynamicAction.xpGained.length > 0 ||
+        (dynamicAction.failureXpGained?.length ?? 0) > 0
+          ? {
+              xpGained:
+                dynamicAction.baseSuccessChance !== undefined
+                  ? mapConditionalActionXp(
+                      dynamicAction.xpGained,
+                      dynamicAction.failureXpGained ?? [],
+                    )
+                  : dynamicAction.xpGained.map((entry) => ({
+                      skillId: entry.skillId,
+                      ...(entry.targetId ? { targetId: entry.targetId } : {}),
+                      experience: entry.experience,
+                    })),
+            }
+          : {}),
+      },
+      cycleSteps,
+      ...(variant.modifiers?.length
+        ? { modifiers: mapVariantModifiers(variant.modifiers) }
+        : {}),
+    };
+  }
+
   const actionsPerHour = variant.actionsPerHour;
-  const actionType = variant.actionType;
   if (
     typeof actionsPerHour !== "number" ||
     actionsPerHour < 0 ||
@@ -1909,6 +2414,7 @@ function buildVariantUpdatePayload(variant: Variant): UpdateVariantDto {
       `Variant actionsPerHour must be between 0 and ${MAX_ACTIONS_PER_HOUR} with up to ${MAX_ACTIONS_PER_HOUR_DECIMAL_PLACES} decimal places`,
     );
   }
+  const actionType = variant.actionType;
   if (!actionType || !VARIANT_ACTION_TYPE_OPTIONS.includes(actionType)) {
     throw new Error(
       `Variant actionType must be one of: ${VARIANT_ACTION_TYPE_OPTIONS.join(", ")}`,
@@ -1919,9 +2425,10 @@ function buildVariantUpdatePayload(variant: Variant): UpdateVariantDto {
     ...buildVariantSignaturePayload(variant),
     icon_id,
     iconSource: normalizeIconSource(variant.iconSource),
+    calculationMode: "fixed",
     actionsPerHour,
     actionType,
-  };
+  } as FixedUpdateVariantDto;
 }
 
 function buildMethodWithVariantsUrl(
@@ -1930,8 +2437,10 @@ function buildMethodWithVariantsUrl(
 ): URL {
   const url = toApiUrl(path);
   variants.forEach((variant) => {
-    url.searchParams.append("actionsPerHour", String(variant.actionsPerHour));
-    url.searchParams.append("actionType", variant.actionType);
+    if (variant.calculationMode === "fixed") {
+      url.searchParams.append("actionsPerHour", String(variant.actionsPerHour));
+      url.searchParams.append("actionType", variant.actionType);
+    }
   });
   return url;
 }

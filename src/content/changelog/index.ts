@@ -14,6 +14,15 @@ const changelogLoaders = import.meta.glob("./*.md", {
 
 const entries: ChangelogEntry[] = [
   {
+    slug: "2026-12-07-v2026-12-07-pr159",
+    date: "2026-12-07",
+    version: "v2026.12.07-pr159",
+    title: "Basic dynamic methods an Hardcore market",
+    summary:
+      "Latest user-facing updates, improvements, and fixes in RSMethods.",
+    fileName: "2026-12-07-v2026-12-07-pr159.md",
+  },
+  {
     slug: "2026-08-27-v2026-08-27-pr148",
     date: "2026-08-27",
     version: "v2026.08.27-pr148",

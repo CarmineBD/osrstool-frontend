@@ -11,6 +11,11 @@ import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { useNavigate, useParams } from "react-router-dom";
 import { useUsername } from "@/contexts/UsernameContext";
+import { calculateDynamicCycleSummary } from "@/lib/dynamicCycle";
+import {
+  createEditorDynamicAction,
+  MAX_BASE_SUCCESS_CHANCE,
+} from "@/features/method-upsert/dynamicActionFailureState";
 import { getMethodDetailQueryKey, normalizeMethodSlug } from "@/lib/queryKeys";
 import {
   ApiRequestError,
@@ -43,6 +48,7 @@ import {
   MAX_CLICK_INTENSITY,
   MAX_ITEM_QUANTITY,
   MAX_ITEM_QUANTITY_DECIMAL_PLACES,
+  MAX_SKILL_CURVE_LEVEL,
   MAX_SKILL_LEVEL,
   MAX_XP_HOUR_SKILLS,
   MAX_XP_PER_HOUR,
@@ -100,6 +106,7 @@ export type MethodUpsertSubmitValues = z.output<typeof methodFormSchema>;
 
 const createEmptyVariant = (label = "New variant"): Variant => ({
   label,
+  calculationMode: "fixed",
   members: false,
   description: "",
   actionsPerHour: undefined,
@@ -110,6 +117,91 @@ const createEmptyVariant = (label = "New variant"): Variant => ({
   inputs: [],
   outputs: [],
 });
+
+function createEditorVariant(variant: Variant): Variant {
+  if (variant.calculationMode !== "dynamic" || !variant.dynamicAction) {
+    return variant;
+  }
+
+  return {
+    ...variant,
+    dynamicAction: createEditorDynamicAction(variant.dynamicAction),
+  };
+}
+
+function createTargetId(): string {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(
+    /[xy]/g,
+    (character) => {
+      const random = Math.floor(Math.random() * 16);
+      const value = character === "x" ? random : (random & 0x3) | 0x8;
+      return value.toString(16);
+    },
+  );
+}
+
+function duplicateDynamicVariantTargets(variant: Variant): Variant {
+  if (variant.calculationMode !== "dynamic" || !variant.dynamicAction) {
+    return variant;
+  }
+
+  const actionId = createTargetId();
+  const stepTargetIds = new Map<string, string>();
+  const cycleSteps = (variant.cycleSteps ?? []).map((step) => {
+    const currentTargetId = step.targetId ?? step.id;
+    const targetId = createTargetId();
+    if (currentTargetId) stepTargetIds.set(currentTargetId, targetId);
+    return { ...step, id: undefined, targetId };
+  });
+  const dynamicAction = {
+    ...variant.dynamicAction,
+    id: actionId,
+    inputs: variant.dynamicAction.inputs.map((item) => ({
+      ...item,
+      targetId: undefined,
+    })),
+    outputs: variant.dynamicAction.outputs.map((item) => ({
+      ...item,
+      targetId: undefined,
+    })),
+    xpGained: variant.dynamicAction.xpGained.map((entry) => ({
+      ...entry,
+      targetId: undefined,
+    })),
+    failureInputs: variant.dynamicAction.failureInputs?.map((item) => ({
+      ...item,
+      targetId: undefined,
+    })),
+    failureOutputs: variant.dynamicAction.failureOutputs?.map((item) => ({
+      ...item,
+      targetId: undefined,
+    })),
+    failureXpGained: variant.dynamicAction.failureXpGained?.map((entry) => ({
+      ...entry,
+      targetId: undefined,
+    })),
+  };
+
+  return {
+    ...variant,
+    dynamicAction,
+    cycleSteps,
+    modifiers: variant.modifiers?.map((modifier) => ({
+      ...modifier,
+      id: undefined,
+      effects: modifier.effects.map((effect) => ({
+        ...effect,
+        id: undefined,
+        target_id:
+          effect.target_type === "actions"
+            ? actionId
+            : (stepTargetIds.get(effect.target_id) ?? effect.target_id),
+      })),
+    })),
+  };
+}
 
 function normalizeVariantLabel(label: string): string {
   return label.trim().toLowerCase();
@@ -154,8 +246,187 @@ function isCombatRequirementSkill(skill: string): boolean {
   return skill.trim().toLowerCase() === "combat";
 }
 
+export function validateDynamicModifiers(
+  variant: Variant,
+  variantLabel: string,
+): string | null {
+  const modifiers = variant.modifiers ?? [];
+  if (modifiers.length === 0) return null;
+
+  const actionId = variant.dynamicAction?.id;
+  const cycleStepIds = new Set(
+    (variant.cycleSteps ?? []).map((step) => step.targetId ?? step.id),
+  );
+  if (!actionId || cycleStepIds.has(undefined)) {
+    return `${variantLabel}: modifiers require an action and target IDs for every cycle step.`;
+  }
+
+  const selectedSkills = new Set<number>();
+  for (const [modifierIndex, modifier] of modifiers.entries()) {
+    const modifierLabel = `modifier ${modifierIndex + 1}`;
+    if (!modifier.name.trim()) {
+      return `${variantLabel}: ${modifierLabel} name is required.`;
+    }
+    if (modifier.name.trim().length > 160) {
+      return `${variantLabel}: ${modifierLabel} name must be 160 characters or fewer.`;
+    }
+    if (modifier.type === "skill_level") {
+      const skillId = modifier.skill_id;
+      if (
+        typeof skillId !== "number" ||
+        !Number.isSafeInteger(skillId) ||
+        skillId <= 0
+      ) {
+        return `${variantLabel}: ${modifierLabel} must select a skill.`;
+      }
+      if (selectedSkills.has(skillId)) {
+        return `${variantLabel}: a skill can only have one modifier.`;
+      }
+      selectedSkills.add(skillId);
+    }
+    if (modifier.effects.length === 0) {
+      return `${variantLabel}: ${modifierLabel} requires at least one effect.`;
+    }
+
+    for (const [effectIndex, effect] of modifier.effects.entries()) {
+      const effectLabel = `${modifierLabel}, effect ${effectIndex + 1}`;
+      const actionFields = ["baseSuccessChance", "rollIntervalTicks"];
+      const cycleFields = [
+        "durationTicks",
+        "clicksMade",
+        "isAfk",
+        "actionsMade",
+      ];
+      const fields =
+        effect.target_type === "actions" ? actionFields : cycleFields;
+      const isKnownTarget =
+        effect.target_type === "actions"
+          ? effect.target_id === actionId
+          : cycleStepIds.has(effect.target_id);
+      if (!isKnownTarget || !fields.includes(effect.target_property)) {
+        return `${variantLabel}: ${effectLabel} has an invalid target or field.`;
+      }
+      if (
+        !["set", "add", "multiply"].includes(effect.operation) ||
+        (effect.target_property === "isAfk" && effect.operation !== "set")
+      ) {
+        return `${variantLabel}: ${effectLabel} has an invalid operation.`;
+      }
+
+      const isAfk = effect.target_property === "isAfk";
+      const tickField =
+        effect.target_property === "durationTicks" ||
+        effect.target_property === "rollIntervalTicks";
+      const successChance = effect.target_property === "baseSuccessChance";
+      const decimalField =
+        effect.target_property === "clicksMade" ||
+        effect.target_property === "actionsMade";
+      const mustUseCurve = modifier.type === "skill_level" && !isAfk;
+      if (
+        (mustUseCurve && effect.value_type !== "curve") ||
+        (!mustUseCurve && effect.value_type !== "constant")
+      ) {
+        return `${variantLabel}: ${effectLabel} has an invalid value type.`;
+      }
+      if (isAfk) {
+        if (typeof effect.value !== "boolean") {
+          return `${variantLabel}: ${effectLabel} must use a true or false value.`;
+        }
+        continue;
+      }
+
+      const validateNumber = (value: number): string | null => {
+        if (!Number.isFinite(value)) return "must use a number.";
+        if (successChance) {
+          if (
+            effect.operation === "set" &&
+            (value <= 0 ||
+              value > 1 ||
+              !hasAtMostDecimalPlaces(value * 100, 2))
+          ) {
+            return "success chance must be greater than 0% and at most 100%, with up to 2 decimals.";
+          }
+          if (
+            effect.operation === "add" &&
+            !hasAtMostDecimalPlaces(value * 100, 2)
+          ) {
+            return "success chance adjustments must use up to 2 decimal places.";
+          }
+          if (
+            effect.operation === "multiply" &&
+            (value < 0 || !hasAtMostDecimalPlaces(value, 2))
+          ) {
+            return "success chance multipliers must be non-negative numbers with up to 2 decimals.";
+          }
+        }
+        if (tickField) {
+          if (
+            effect.operation === "set" &&
+            (!Number.isSafeInteger(value) ||
+              (effect.target_property === "rollIntervalTicks" && value <= 0) ||
+              (effect.target_property === "durationTicks" && value < 0))
+          ) {
+            return "duration and roll interval values must be valid multiples of 0.6 seconds.";
+          }
+          if (
+            effect.operation === "add" &&
+            !Number.isSafeInteger(value)
+          ) {
+            return "duration and roll interval adjustments must be valid multiples of 0.6 seconds.";
+          }
+          if (effect.operation === "multiply" && value < 0) {
+            return "duration and roll interval multipliers must be non-negative.";
+          }
+        }
+        if (decimalField && !hasAtMostDecimalPlaces(value, 2)) {
+          return "must use at most 2 decimal places.";
+        }
+        return null;
+      };
+
+      if (effect.value_type === "constant") {
+        if (typeof effect.value !== "number") {
+          return `${variantLabel}: ${effectLabel} must use a number.`;
+        }
+        const valueError = validateNumber(effect.value);
+        if (valueError) return `${variantLabel}: ${effectLabel} ${valueError}`;
+        continue;
+      }
+
+      if (
+        typeof effect.value !== "object" ||
+        effect.value === null ||
+        effect.value.interpolation !== "linear" ||
+        !Array.isArray(effect.value.points) ||
+        effect.value.points.length < 2 ||
+        effect.value.points.length > MAX_SKILL_LEVEL
+      ) {
+        return `${variantLabel}: ${effectLabel} needs between 2 and ${MAX_SKILL_LEVEL} curve points.`;
+      }
+      for (const [pointIndex, point] of effect.value.points.entries()) {
+        if (
+          !Number.isSafeInteger(point.input) ||
+          point.input < 1 ||
+          point.input > MAX_SKILL_CURVE_LEVEL ||
+          (pointIndex > 0 &&
+            point.input <= effect.value.points[pointIndex - 1].input)
+        ) {
+          return `${variantLabel}: ${effectLabel} curve levels must be strictly increasing from 1 to ${MAX_SKILL_CURVE_LEVEL}.`;
+        }
+        const valueError = validateNumber(point.output);
+        if (valueError) {
+          return `${variantLabel}: ${effectLabel} curve point ${pointIndex + 1} ${valueError}`;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
 function validateVariant(variant: Variant, index: number): string | null {
   const variantLabel = variant.label?.trim() || `Variant ${index + 1}`;
+  const isDynamic = variant.calculationMode === "dynamic";
 
   if (!variant.label?.trim()) {
     return `${variantLabel}: name is required.`;
@@ -169,26 +440,120 @@ function validateVariant(variant: Variant, index: number): string | null {
   if (!normalizeIconId(variant.icon_id)) {
     return `${variantLabel}: icon is required.`;
   }
-  if (variant.actionsPerHour === undefined) {
+  if (!isDynamic && variant.actionsPerHour === undefined) {
     return `${variantLabel}: actions/hr is required.`;
   }
   if (
-    variant.actionsPerHour < 0 ||
-    variant.actionsPerHour > MAX_ACTIONS_PER_HOUR ||
-    !hasAtMostDecimalPlaces(
-      variant.actionsPerHour,
-      MAX_ACTIONS_PER_HOUR_DECIMAL_PLACES,
-    )
+    !isDynamic &&
+    (variant.actionsPerHour! < 0 ||
+      variant.actionsPerHour! > MAX_ACTIONS_PER_HOUR ||
+      !hasAtMostDecimalPlaces(
+        variant.actionsPerHour!,
+        MAX_ACTIONS_PER_HOUR_DECIMAL_PLACES,
+      ))
   ) {
     return `${variantLabel}: actions/hr must be between 0 and ${MAX_ACTIONS_PER_HOUR} with up to ${MAX_ACTIONS_PER_HOUR_DECIMAL_PLACES} decimal places.`;
   }
-  if (!variant.actionType) {
-    return `${variantLabel}: action type is required.`;
+  if (!isDynamic) {
+    if (!variant.actionType) {
+      return `${variantLabel}: action type is required.`;
+    }
+    if (!VARIANT_ACTION_TYPE_OPTIONS.includes(variant.actionType)) {
+      return `${variantLabel}: action type must be one of ${VARIANT_ACTION_TYPE_OPTIONS.join(", ")}.`;
+    }
   }
-  if (!VARIANT_ACTION_TYPE_OPTIONS.includes(variant.actionType)) {
-    return `${variantLabel}: action type must be one of ${VARIANT_ACTION_TYPE_OPTIONS.join(", ")}.`;
+  if (isDynamic) {
+    const dynamicAction = variant.dynamicAction;
+    if (!dynamicAction?.name.trim()) {
+      return `${variantLabel}: action name is required.`;
+    }
+    if (
+      !Number.isSafeInteger(dynamicAction.rollIntervalTicks) ||
+      dynamicAction.rollIntervalTicks <= 0
+    ) {
+      return `${variantLabel}: roll interval must be a positive multiple of 0.6 seconds.`;
+    }
+    if (!variant.cycleSteps?.length) {
+      return `${variantLabel}: at least one cycle step is required.`;
+    }
+    if (!variant.cycleSteps.some((step) => (step.actionsMade ?? 0) > 0)) {
+      return `${variantLabel}: cycle must include at least one step that generates actions.`;
+    }
+    const hasFailureConfiguration =
+      dynamicAction.failureInputs !== undefined ||
+      dynamicAction.failureOutputs !== undefined ||
+      dynamicAction.failureXpGained !== undefined;
+    if (
+      (hasFailureConfiguration && dynamicAction.baseSuccessChance === undefined) ||
+      (dynamicAction.baseSuccessChance !== undefined &&
+        (!Number.isFinite(dynamicAction.baseSuccessChance) ||
+          dynamicAction.baseSuccessChance < 0.0001 ||
+          dynamicAction.baseSuccessChance > MAX_BASE_SUCCESS_CHANCE ||
+          !hasAtMostDecimalPlaces(dynamicAction.baseSuccessChance, 4)))
+    ) {
+      return `${variantLabel}: base success chance must be between 0.01% and 100%.`;
+    }
+    if (dynamicAction.xpGained.length > MAX_XP_HOUR_SKILLS) {
+      return `${variantLabel}: XP received supports at most ${MAX_XP_HOUR_SKILLS} skills.`;
+    }
+    for (const entry of dynamicAction.xpGained) {
+      if (
+        !Number.isSafeInteger(entry.skillId) ||
+        entry.skillId <= 0 ||
+        !Number.isFinite(entry.experience) ||
+        entry.experience < 0 ||
+        entry.experience > MAX_XP_PER_HOUR
+      ) {
+        return `${variantLabel}: XP received must use a valid skill and amount.`;
+      }
+    }
+    for (const entry of dynamicAction.failureXpGained ?? []) {
+      if (
+        !Number.isSafeInteger(entry.skillId) ||
+        entry.skillId <= 0 ||
+        !Number.isFinite(entry.experience) ||
+        entry.experience < 0 ||
+        entry.experience > MAX_XP_PER_HOUR
+      ) {
+        return `${variantLabel}: failure XP received must use a valid skill and amount.`;
+      }
+    }
+    for (const [stepIndex, step] of variant.cycleSteps.entries()) {
+      if (!step.name.trim()) {
+        return `${variantLabel}: cycle step ${stepIndex + 1} name is required.`;
+      }
+      if (!Number.isSafeInteger(step.clicksMade) || step.clicksMade < 0) {
+        return `${variantLabel}: cycle step ${stepIndex + 1} clicks must be a non-negative integer.`;
+      }
+      const actionsMade = step.actionsMade ?? 0;
+      if (!Number.isSafeInteger(actionsMade) || actionsMade < 0) {
+        return `${variantLabel}: cycle step ${stepIndex + 1} actions made must be a non-negative integer.`;
+      }
+      if (actionsMade === 0) {
+        if (
+          !Number.isSafeInteger(step.durationTicks) ||
+          (step.durationTicks ?? 0) < 0
+        ) {
+          return `${variantLabel}: cycle step ${stepIndex + 1} duration must be a non-negative multiple of 0.6 seconds.`;
+        }
+      }
+      if (typeof step.isAfk !== "boolean") {
+        return `${variantLabel}: cycle step ${stepIndex + 1} AFK value is required.`;
+      }
+    }
+    if (
+      (calculateDynamicCycleSummary(
+        variant.cycleSteps,
+        dynamicAction.rollIntervalTicks,
+      ).cycleTotalDurationTicks ?? 0) <= 0
+    ) {
+      return `${variantLabel}: total cycle duration must be greater than zero.`;
+    }
+    const modifiersError = validateDynamicModifiers(variant, variantLabel);
+    if (modifiersError) return modifiersError;
   }
   if (
+    !isDynamic &&
     variant.clickIntensity !== undefined &&
     (!Number.isInteger(variant.clickIntensity) ||
       variant.clickIntensity < 0 ||
@@ -197,6 +562,7 @@ function validateVariant(variant: Variant, index: number): string | null {
     return `${variantLabel}: clicks/hr must be an integer between 0 and ${MAX_CLICK_INTENSITY}.`;
   }
   if (
+    !isDynamic &&
     variant.afkiness !== undefined &&
     (!Number.isInteger(variant.afkiness) ||
       variant.afkiness < 0 ||
@@ -204,10 +570,10 @@ function validateVariant(variant: Variant, index: number): string | null {
   ) {
     return `${variantLabel}: % AFK must be an integer between 0 and ${MAX_AFKINESS}.`;
   }
-  if ((variant.xpHour?.length ?? 0) > MAX_XP_HOUR_SKILLS) {
+  if (!isDynamic && (variant.xpHour?.length ?? 0) > MAX_XP_HOUR_SKILLS) {
     return `${variantLabel}: XP per hour supports at most ${MAX_XP_HOUR_SKILLS} skills.`;
   }
-  for (const entry of variant.xpHour ?? []) {
+  for (const entry of isDynamic ? [] : (variant.xpHour ?? [])) {
     if (
       !Number.isInteger(entry.experience) ||
       entry.experience < 0 ||
@@ -216,16 +582,29 @@ function validateVariant(variant: Variant, index: number): string | null {
       return `${variantLabel}: XP per hour must be an integer between 0 and ${MAX_XP_PER_HOUR}.`;
     }
   }
-  if ((variant.inputs?.length ?? 0) > INPUTS_MAX_COUNT) {
+  const dynamicAction = variant.dynamicAction;
+  const editableInputs = isDynamic
+    ? [
+        ...(dynamicAction?.inputs ?? []),
+        ...(dynamicAction?.failureInputs ?? []),
+      ]
+    : (variant.inputs ?? []);
+  const editableOutputs = isDynamic
+    ? [
+        ...(dynamicAction?.outputs ?? []),
+        ...(dynamicAction?.failureOutputs ?? []),
+      ]
+    : (variant.outputs ?? []);
+  if (editableInputs.length > INPUTS_MAX_COUNT) {
     return `${variantLabel}: inputs can contain at most ${INPUTS_MAX_COUNT} items.`;
   }
-  if ((variant.outputs?.length ?? 0) > OUTPUTS_MAX_COUNT) {
+  if (editableOutputs.length > OUTPUTS_MAX_COUNT) {
     return `${variantLabel}: outputs can contain at most ${OUTPUTS_MAX_COUNT} items.`;
   }
 
   const ioEntries = [
-    ...(variant.inputs ?? []).map((entry) => ({ ...entry, bucket: "input" })),
-    ...(variant.outputs ?? []).map((entry) => ({ ...entry, bucket: "output" })),
+    ...editableInputs.map((entry) => ({ ...entry, bucket: "input" })),
+    ...editableOutputs.map((entry) => ({ ...entry, bucket: "output" })),
   ];
   for (const entry of ioEntries) {
     if (
@@ -516,7 +895,7 @@ export function useMethodUpsert(mode: MethodUpsertMode) {
     if (!isEditMode) return;
     if (!method) return;
 
-    const nextVariants = method.variants ?? [];
+    const nextVariants = (method.variants ?? []).map(createEditorVariant);
     setVariants(nextVariants);
     setInitialVariantsSignature(getVariantsSignature(nextVariants));
     setEnabled(method.enabled ?? true);
@@ -673,11 +1052,12 @@ export function useMethodUpsert(mode: MethodUpsertMode) {
       return;
     }
 
-    setUserError(
+    const message =
       submitError instanceof Error
         ? submitError.message
-        : "Failed to save method",
-    );
+        : "Failed to save method";
+    setUserError(message);
+    setSubmitValidationMessage(message);
   };
 
   const runSubmit = async (
@@ -810,7 +1190,7 @@ export function useMethodUpsert(mode: MethodUpsertMode) {
         currentVariants,
       );
       const nextVariant: Variant = {
-        ...cloned,
+        ...duplicateDynamicVariantTargets(cloned),
         id: undefined,
         slug: undefined,
         label: nextLabel,
