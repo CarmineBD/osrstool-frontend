@@ -33,6 +33,7 @@ import { AcceptTermsPage } from "./pages/AcceptTermsPage";
 import { AccountAuthenticatedPage } from "./pages/AccountAuthenticatedPage";
 import { AccountOsrsUsernamePage } from "./pages/AccountOsrsUsernamePage";
 import { FeedbackPage } from "./pages/FeedbackPage";
+import { MarketModeProvider } from "./contexts/MarketModeContext";
 
 const LazyMethodDetail = lazy(() =>
   import("./pages/MethodDetail").then((module) => ({
@@ -46,6 +47,7 @@ const LazyAdminPage = lazy(() => import("./pages/AdminPage"));
 function App() {
   return (
     <ThemeProvider>
+      <MarketModeProvider>
       <AuthProvider>
         <PresenceHeartbeat />
         <BrowserRouter>
@@ -174,6 +176,7 @@ function App() {
           </UsernameProvider>
         </BrowserRouter>
       </AuthProvider>
+      </MarketModeProvider>
     </ThemeProvider>
   );
 }

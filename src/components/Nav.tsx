@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Menu, X } from "lucide-react";
 import { IconBrandDiscord } from "@tabler/icons-react";
 import { ThemeToggle } from "@/components/ThemeToggle";
+import { MarketModeToggle } from "@/components/MarketModeToggle";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import {
@@ -394,6 +395,7 @@ export function Nav({ hideInput }: Props) {
           </Tooltip>
 
           <ThemeToggle labelClassName="hidden xl:inline" />
+          <MarketModeToggle className="hidden sm:flex" />
 
           {!hideInput && (
             <div className="hidden flex-col gap-1 lg:flex">
@@ -672,6 +674,9 @@ export function Nav({ hideInput }: Props) {
               Admin
             </Link>
           ) : null}
+          <div className="mt-2 flex justify-center rounded-xl bg-surface-panel-elevated px-3 py-2 sm:hidden">
+            <MarketModeToggle />
+          </div>
         </div>
       </div>
     </nav>
